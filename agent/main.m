@@ -13,6 +13,7 @@
 #import <dlfcn.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <signal.h>
 #import "../common/store_index.h"
 
 extern bool _set_user_dir_suffix(const char *suffix);
@@ -230,9 +231,31 @@ static id FallbackImage(id icon, CGFloat points, CGFloat scale)
 }
 @end
 
+/* an exception is reported before it is thrown: on pearOS the unwinding of an exception through the frames of the shared cache crashes (SIGBUS in libunwind), so the
+ * reason would be lost; the line goes to stderr and to /tmp/iconservicesagent-exceptions.log */
+typedef id (*objc_exception_preprocessor)(id);
+extern objc_exception_preprocessor objc_setExceptionPreprocessor(objc_exception_preprocessor);
+static objc_exception_preprocessor prev_pre;
+static id report_exception(id e)
+{
+	NSString *line = [NSString stringWithFormat: @"iconservicesagent: exception %@: %@\n%@\n", [e name], [e reason], [[e callStackSymbols] componentsJoinedByString: @"\n"]];
+	fputs(line.UTF8String, stderr);
+	FILE *f = fopen("/tmp/iconservicesagent-exceptions.log", "a"); if (f) { fputs(line.UTF8String, f); fclose(f); }
+	return prev_pre ? prev_pre(e) : e;
+}
+
+extern int backtrace(void **, int); extern void backtrace_symbols_fd(void *const *, int, int);
+static void crashed(int sig)	/* pearOS keeps no crash reports: the backtrace of a fatal signal goes to stderr (the job's StandardErrorPath) */
+{
+	void *f[64]; int n = backtrace(f, 64); char b[64]; snprintf(b, sizeof b, "iconservicesagent: signal %d, backtrace:\n", sig); write(2, b, strlen(b));
+	backtrace_symbols_fd(f, n, 2); signal(sig, SIG_DFL); raise(sig);
+}
+
 int main(void)
 {
 	@autoreleasepool {
+		prev_pre = objc_setExceptionPreprocessor(report_exception);
+		signal(SIGILL, crashed); signal(SIGBUS, crashed); signal(SIGSEGV, crashed); signal(SIGABRT, crashed);
 		_set_user_dir_suffix("com.apple.iconservicesagent");
 		if (!dlopen("/System/Library/PrivateFrameworks/IconServices.framework/IconServices", RTLD_NOW)) { fprintf(stderr, "iconservicesagent: IconServices.framework: %s\n", dlerror()); return 1; }
 		IconCacheService *service = [IconCacheService new];
