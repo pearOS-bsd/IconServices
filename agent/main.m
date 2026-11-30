@@ -14,6 +14,7 @@
 #import <sys/stat.h>
 #import <unistd.h>
 #import <signal.h>
+#import <pthread.h>
 #import "../common/store_index.h"
 
 extern bool _set_user_dir_suffix(const char *suffix);
@@ -251,6 +252,31 @@ static void crashed(int sig)	/* pearOS keeps no crash reports: the backtrace of 
 	backtrace_symbols_fd(f, n, 2); signal(sig, SIG_DFL); raise(sig);
 }
 
+/* the watchdog: every 10 s the agent asks itself for the cache configuration through its own Mach service, as a client does.  On pearOS a client that dies in the middle of
+ * a request (the Dock restarted after a display change) can leave the listener's workloop owned by a parked thread (darwinator workloop emulation, open: see IconServices
+ * README): the agent then never answers again and every new client (Dock, ControlCenter, Spotlight) waits for ever in +[ISIconManager sharedInstance].  With no answer
+ * in 15 s the agent exits; launchd starts a new one on the next request (the job has no KeepAlive: on demand) */
+static void *watchdog(void *arg)
+{
+	(void)arg;
+	sleep(20);
+	for (;;) {
+		@autoreleasepool {
+			NSXPCInterface *i = MSG(id, id, SEL)([NSXPCInterface class], sel_registerName("_IS_iconCacheServiceInterface"));
+			NSXPCConnection *c = [[NSXPCConnection alloc] initWithMachServiceName: @"com.apple.iconservices" options: 0];
+			c.remoteObjectInterface = i; [c resume];
+			dispatch_semaphore_t done = dispatch_semaphore_create(0); __block BOOL answered = NO;
+			id proxy = [c remoteObjectProxyWithErrorHandler: ^(NSError *e) { (void)e; dispatch_semaphore_signal(done); }];
+			MSG(void, id, SEL, id)(proxy, sel_registerName("fetchCacheConfigurationWithReply:"), ^(id conf) { (void)conf; answered = YES; dispatch_semaphore_signal(done); });
+			long late = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+			MSG(void, id, SEL)(c, sel_registerName("invalidate"));
+			if (late != 0 || !answered) { fprintf(stderr, "iconservicesagent: watchdog: no answer from our own service in 15 s (wedged listener): exiting, launchd starts a new agent\n"); _exit(1); }
+		}
+		sleep(10);
+	}
+	return NULL;
+}
+
 int main(void)
 {
 	@autoreleasepool {
@@ -262,6 +288,7 @@ int main(void)
 		NSXPCListener *listener = [[NSXPCListener alloc] initWithMachServiceName: @"com.apple.iconservices"];
 		listener.delegate = service;
 		[listener resume];
+		if (!getenv("ISAGENT_NO_WATCHDOG")) { pthread_t t; pthread_create(&t, NULL, watchdog, NULL); pthread_detach(t); }
 		[[NSRunLoop currentRunLoop] run];
 	}
 	return 0;
