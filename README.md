@@ -35,3 +35,14 @@ IconRendering (26.7.2) has a software renderer (`isUsingSoftwareRenderer`, switc
 Metal symbols the three frameworks import (IconRendering, RenderBox, IconServices): 26 C symbols / classes and 267 selectors; the Metal.framework of `dynldr` lacks 11 of the symbols (function stitching, visible function tables, binary archives, `MTLPixelFormatGetInfoForDevice`, `_MTLOverrideCurrentPreferredDevice` ...) and about 40 of the selectors, so it would not run RenderBox's GPU path as it is.
 
 The launchd jobs (`launchd/*.plist`, the format of the Mac's; on pearOS the launchd of `d` reads them, `@USER@` is the console user, put in by rc.d/wsbsd_macstack of the image): the agent and lsd run as the user and start on demand, like the Mac's per-user jobs.
+
+## Known: the agent's listener can wedge when a client dies (pearOS, 2026-11-30)
+
+A client of `com.apple.iconservices` that dies (the Dock restarted after a display change, a crash) can leave the
+agent's XPC listener workloop owned by a parked thread (darwinator's emulation of libdispatch workloops: `wl_dump`
+shows queues whose state still holds the owner `tid << 8` after `D`one).  The agent then never answers again and
+every new client waits for ever in `+[ISIconManager sharedInstance]` (Dock, ControlCenter and Spotlight do not
+appear).  Reproduce: clear the icon store, restart the agent and the Dock, kill the Dock 3-6 s later, start it
+again (`/tmp/wedge.sh` in the session notes).  Until darwinator is fixed the agent runs a watchdog (it asks its own
+service every 3 s and exits after 5 s without an answer; launchd starts a new agent on demand), the Dock asks again
+for icons it did not get, and WindowServer restarts the agent with the clients it restarts after a display change.
