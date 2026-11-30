@@ -10,6 +10,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #import <dlfcn.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -21,11 +22,16 @@ extern bool _set_user_dir_suffix(const char *suffix);
 extern unsigned char *CC_MD5(const void *data, uint32_t len, unsigned char *md);
 
 #define MSG(T, ...) ((T (*)(__VA_ARGS__))objc_msgSend)
+/* alloc + init through objc_msgSend with ARC (RETAINED_ALLOC / ADOPT): the alloc's +1 leaves ARC (__bridge_retained), the init consumes it and its result comes back under ARC (__bridge_transfer).
+ * Passing [X alloc] straight to a cast objc_msgSend let ARC release the receiver once more after the init: for a class cluster whose alloc answers a shared placeholder
+ * (+[IFImage allocWithZone:] -> imageFactory) the placeholder was over-released and the second IFImage of the agent crashed in objc_retain (SIGSEGV) */
+#define RETAINED_ALLOC(cls) ((__bridge_retained void *)[(cls) alloc])
+#define ADOPT(p) ((__bridge_transfer id)(p))
 
 static void Log(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static void Log(NSString *fmt, ...)
 {
-	if (!getenv("ISAGENT_LOG")) return;
+	if (!getenv("ISAGENT_LOG") && access("/tmp/iconservicesagent.log-on", F_OK) != 0) return;	/* the file switches the log on for an agent that launchd starts */
 	va_list a; va_start(a, fmt); NSString *s = [[NSString alloc] initWithFormat: fmt arguments: a]; va_end(a);
 	fprintf(stderr, "iconservicesagent: %s\n", s.UTF8String);
 }
@@ -102,15 +108,51 @@ static id FallbackImage(id icon, CGFloat points, CGFloat scale)
 	if ([cls isEqualToString: @"ISBundleIcon"] && [icon respondsToSelector: @selector(url)]) {
 		NSURL *f = BundleIconFile([icon valueForKey: @"url"]);
 		if (f) src = CGImageSourceCreateWithURL((__bridge CFURLRef)f, NULL);
-	} else if ([cls isEqualToString: @"ISIcnsIcon"] && [icon respondsToSelector: @selector(icnsData)]) {
-		NSData *d = [icon valueForKey: @"icnsData"];
+	} else if ([cls isEqualToString: @"ISIcnsIcon"]) {	/* the icns of the icon: its data, else its file (ISIcnsIcon initWithContentOfURL: keeps the URL) */
+		NSData *d = nil; NSURL *u = nil;
+		@try { if ([icon respondsToSelector: @selector(icnsData)]) d = [icon valueForKey: @"icnsData"]; } @catch (id e) { (void)e; }
+		@try { if (!d && [icon respondsToSelector: @selector(url)]) u = [icon valueForKey: @"url"]; } @catch (id e) { (void)e; }
+		/* else the first NSURL or NSData in its instance variables or in those of its ISIcns (_internalICNS: what an icon that came through XPC keeps) */
+		id objs[2] = { icon, nil };
+		@try { objs[1] = [icon valueForKey: @"internalICNS"]; } @catch (id e) { (void)e; }
+		if (!objs[1]) { Ivar i2 = class_getInstanceVariable([icon class], "_internalICNS"); if (i2) objs[1] = object_getIvar(icon, i2); }
+		for (int o = 0; o < 2 && !d && !u; o++) if (objs[o]) {
+			for (Class k = [objs[o] class]; k && k != [NSObject class] && !d && !u; k = class_getSuperclass(k)) {
+				unsigned n = 0; Ivar *iv = class_copyIvarList(k, &n);
+				for (unsigned q = 0; q < n && !d && !u; q++) { const char *t = ivar_getTypeEncoding(iv[q]); if (!t || t[0] != '@') continue; id v = object_getIvar(objs[o], iv[q]);
+					if (o == 1) Log(@"  ISIcns.%s %s = %@", ivar_getName(iv[q]), t, [v class]);
+					if ([v isKindOfClass: [NSURL class]]) u = v; else if ([v isKindOfClass: [NSData class]] && [(NSData *)v length]) d = v; }
+				free(iv);
+			}
+		}
 		if (d) src = CGImageSourceCreateWithData((__bridge CFDataRef)d, NULL);
+		else if ([u isKindOfClass: [NSURL class]]) src = CGImageSourceCreateWithURL((__bridge CFURLRef)u, NULL);
+		Log(@"icns icon %@: data %lu url %@ source %p", icon, (unsigned long)d.length, u, src);
+		if (!src) for (Class k = [icon class]; k && k != [NSObject class]; k = class_getSuperclass(k)) { unsigned n = 0; Ivar *iv = class_copyIvarList(k, &n); for (unsigned q = 0; q < n; q++) Log(@"  %s.%s %s", class_getName(k), ivar_getName(iv[q]), ivar_getTypeEncoding(iv[q])); free(iv); }
+	}
+	else if ([cls isEqualToString: @"ISTypeIcon"]) {	/* a type: the icon file that CoreTypes declares for it (UTTypeIconFile of its UTExportedTypeDeclarations: what LaunchServices answers on the Mac) */
+		NSString *type = nil; @try { type = [icon valueForKey: @"type"]; } @catch (id e) { (void)e; }
+		NSString *ct = @"/System/Library/CoreServices/CoreTypes.bundle/Contents/";
+		static NSDictionary *icons; static dispatch_once_t once;
+		dispatch_once(&once, ^{
+			NSMutableDictionary *m = [NSMutableDictionary dictionary];
+			NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile: [ct stringByAppendingString: @"Info.plist"]];
+			for (NSString *key in @[ @"UTExportedTypeDeclarations", @"UTImportedTypeDeclarations" ]) for (NSDictionary *d in info[key]) {
+				NSString *i = d[@"UTTypeIdentifier"], *f = d[@"UTTypeIconFile"];
+				if (![f isKindOfClass: [NSString class]] && [d[@"UTTypeIcons"] isKindOfClass: [NSDictionary class]]) f = d[@"UTTypeIcons"][@"UTTypeIconFile"];	/* macOS 26: the icon file is in UTTypeIcons */
+				if ([i isKindOfClass: [NSString class]] && [f isKindOfClass: [NSString class]] && !m[i]) m[i] = f;
+			}
+			icons = m;
+		});
+		NSString *f = [type isKindOfClass: [NSString class]] ? icons[type] : nil;
+		if (f.length) { if (!f.pathExtension.length) f = [f stringByAppendingPathExtension: @"icns"]; src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath: [[ct stringByAppendingString: @"Resources/"] stringByAppendingString: f]], NULL); }
+		Log(@"type icon %@: %@ (%lu types)", type, f, (unsigned long)icons.count);
 	}
 	CGImageRef im = CopyIcnsImage(src, (size_t)(points * scale + 0.5));
 	if (src) CFRelease(src);
 	if (!im) return nil;
 	Class IF = NSClassFromString(@"IFImage");
-	id out = IF ? MSG(id, id, SEL, CGImageRef, double, CGSize, BOOL)([IF alloc], sel_registerName("initWithCGImage:scale:minimumSize:placeholder:"), im, scale, CGSizeMake(points, points), NO) : nil;
+	id out = IF ? ADOPT(MSG(void *, void *, SEL, CGImageRef, double, CGSize, BOOL)(RETAINED_ALLOC(IF), sel_registerName("initWithCGImage:scale:minimumSize:placeholder:"), im, scale, CGSizeMake(points, points), NO)) : nil;
 	CGImageRelease(im);
 	return out;
 }
@@ -179,17 +221,26 @@ static id FallbackImage(id icon, CGFloat points, CGFloat scale)
 {
 	Class R = NSClassFromString(@"ISGenerationResponse");
 	id icon = [request valueForKey: @"icon"], desc = [request valueForKey: @"imageDescriptor"];
-	if (!icon || !desc) return MSG(id, id, SEL, id)([R alloc], sel_registerName("initWithError:"), [NSError errorWithDomain: NSPOSIXErrorDomain code: EINVAL userInfo: nil]);
+	if (!icon || !desc) return ADOPT(MSG(void *, void *, SEL, id)(RETAINED_ALLOC(R), sel_registerName("initWithError:"), [NSError errorWithDomain: NSPOSIXErrorDomain code: EINVAL userInfo: nil]));
 	CGSize size = MSG(CGSize, id, SEL)(desc, sel_registerName("size"));
 	double scale = MSG(double, id, SEL)(desc, sel_registerName("scale"));
 	if (scale <= 0) scale = 1;
 	NSUUID *iconDigest = [icon valueForKey: @"digest"], *descDigest = [desc valueForKey: @"digest"];
 
-	id ids = nil;
-	id image = MSG(id, id, SEL, id *)(request, sel_registerName("generateImageReturningRecordIdentifiers:"), &ids);
-	NSData *data = image ? [image valueForKey: @"data"] : nil;
+	id ids = nil, image = nil;
+	NSData *data = nil;
+	/* an .icns icon: the file itself (the framework's recipe for it drew an empty image, or crashed in +[IFImage allocWithZone:], on pearOS) */
+	/* a type icon: the icon file that CoreTypes declares for the type (folders, the Trash, Downloads: the framework's recipe needs LaunchServices bindings that pearOS
+	 * does not have yet and drew a generic "?" document or nothing) */
+	NSString *icls = NSStringFromClass([icon class]);
+	if ([icls isEqualToString: @"ISIcnsIcon"] || [icls isEqualToString: @"ISTypeIcon"]) { image = FallbackImage(icon, size.width, scale); data = image ? [image valueForKey: @"data"] : nil; }
+	if (!data) { image = MSG(id, id, SEL, id *)(request, sel_registerName("generateImageReturningRecordIdentifiers:"), &ids); data = image ? [image valueForKey: @"data"] : nil; }
+	if (data && data.length > 48) {	/* an image without one visible pixel (the framework's recipe for an icns on pearOS: the Trash) counts as none */
+		const uint8_t *b = data.bytes; size_t nz = 0; for (size_t k = 48; k < data.length && nz < 64; k++) if (b[k]) nz++;
+		if (nz < 64) { Log(@"%@: the framework's image is empty", icon); data = nil; }
+	}
 	if (!data) { image = FallbackImage(icon, size.width, scale); data = image ? [image valueForKey: @"data"] : nil; Log(@"fallback renderer for %@: %@", icon, data ? @"ok" : @"nothing"); }
-	if (!data) return MSG(id, id, SEL, id)([R alloc], sel_registerName("initWithError:"), [NSError errorWithDomain: NSPOSIXErrorDomain code: ENOENT userInfo: nil]);
+	if (!data) return ADOPT(MSG(void *, void *, SEL, id)(RETAINED_ALLOC(R), sel_registerName("initWithError:"), [NSError errorWithDomain: NSPOSIXErrorDomain code: ENOENT userInfo: nil]));
 
 	/* the unit's name: a name-based UUID of the icon, the descriptor and the size (any stable function works between our components: research U2) */
 	uint8_t key[16 + 16 + 16];
@@ -218,7 +269,7 @@ static id FallbackImage(id icon, CGFloat points, CGFloat scale)
 		if (is_index_add(self.indexPath.fileSystemRepresentation, &v) < 0) Log(@"index: %s", strerror(errno));
 	}
 	Log(@"generated %@ %gpt@%gx -> %@ (%lu bytes)", NSStringFromClass([icon class]), size.width, scale, unit.UUIDString, (unsigned long)data.length);
-	return MSG(id, id, SEL, id, id, id)([R alloc], sel_registerName("initWithData:uuid:validationToken:"), data, unit, tokenData);
+	return ADOPT(MSG(void *, void *, SEL, id, id, id)(RETAINED_ALLOC(R), sel_registerName("initWithData:uuid:validationToken:"), data, unit, tokenData));
 }
 
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)c
@@ -252,14 +303,14 @@ static void crashed(int sig)	/* pearOS keeps no crash reports: the backtrace of 
 	backtrace_symbols_fd(f, n, 2); signal(sig, SIG_DFL); raise(sig);
 }
 
-/* the watchdog: every 10 s the agent asks itself for the cache configuration through its own Mach service, as a client does.  On pearOS a client that dies in the middle of
+/* the watchdog: every 3 s the agent asks itself for the cache configuration through its own Mach service, as a client does.  On pearOS a client that dies in the middle of
  * a request (the Dock restarted after a display change) can leave the listener's workloop owned by a parked thread (darwinator workloop emulation, open: see IconServices
  * README): the agent then never answers again and every new client (Dock, ControlCenter, Spotlight) waits for ever in +[ISIconManager sharedInstance].  With no answer
- * in 15 s the agent exits; launchd starts a new one on the next request (the job has no KeepAlive: on demand) */
+ * in 5 s the agent exits; launchd starts a new one on the next request (the job has no KeepAlive: on demand) */
 static void *watchdog(void *arg)
 {
 	(void)arg;
-	sleep(20);
+	sleep(5);
 	for (;;) {
 		@autoreleasepool {
 			NSXPCInterface *i = MSG(id, id, SEL)([NSXPCInterface class], sel_registerName("_IS_iconCacheServiceInterface"));
@@ -268,11 +319,11 @@ static void *watchdog(void *arg)
 			dispatch_semaphore_t done = dispatch_semaphore_create(0); __block BOOL answered = NO;
 			id proxy = [c remoteObjectProxyWithErrorHandler: ^(NSError *e) { (void)e; dispatch_semaphore_signal(done); }];
 			MSG(void, id, SEL, id)(proxy, sel_registerName("fetchCacheConfigurationWithReply:"), ^(id conf) { (void)conf; answered = YES; dispatch_semaphore_signal(done); });
-			long late = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+			long late = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));	/* the configuration is answered inline, on the connection's queue: 5 s is long */
 			MSG(void, id, SEL)(c, sel_registerName("invalidate"));
-			if (late != 0 || !answered) { fprintf(stderr, "iconservicesagent: watchdog: no answer from our own service in 15 s (wedged listener): exiting, launchd starts a new agent\n"); _exit(1); }
+			if (late != 0 || !answered) { fprintf(stderr, "iconservicesagent: watchdog: no answer from our own service in 5 s (wedged listener): exiting, launchd starts a new agent\n"); _exit(1); }
 		}
-		sleep(10);
+		sleep(3);
 	}
 	return NULL;
 }
