@@ -5,8 +5,13 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
+#include <signal.h>
+#include <unistd.h>
+extern int backtrace(void **, int); extern void backtrace_symbols_fd(void *const *, int, int);
+static void crashed(int sig) { void *f[48]; int n = backtrace(f, 48); char b[64]; snprintf(b, sizeof b, "iscar: signal %d, backtrace:\n", sig); write(2, b, strlen(b)); backtrace_symbols_fd(f, n, 2); _exit(1); }
 int main(int argc, char **argv)
 {
+	signal(SIGILL, crashed); signal(SIGSEGV, crashed); signal(SIGBUS, crashed); signal(SIGTRAP, crashed);
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	@autoreleasepool {
 		if (argc < 2) return 2;
@@ -23,11 +28,12 @@ int main(int argc, char **argv)
 			int k = 0;
 			for (id ni in imgs) {
 				printf("  #%d %s\n", k, class_getName([ni class]));
-				if (![ni respondsToSelector: sel_registerName("image")]) { k++; continue; }
+				{ id r = nil; @try { r = [ni valueForKey: @"_rendition"]; } @catch (id x) { (void)x; } printf("  rendition %s\n", [[r description] UTF8String] ?: "(none)"); if (r && getenv("ISCAR_INFO")) for (Class c = [r class]; c && c != [NSObject class]; c = class_getSuperclass(c)) { unsigned n = 0; Ivar *iv = class_copyIvarList(c, &n); for (unsigned q = 0; q < n; q++) { const char *t = ivar_getTypeEncoding(iv[q]); const char *nm = ivar_getName(iv[q]); char *base = (char *)(__bridge void *)r + ivar_getOffset(iv[q]); (void)nm; if (!strcmp(t, "I") || !strcmp(t, "i")) printf("    %s.%s = %d\n", class_getName(c), nm, *(int *)base); else if (!strcmp(t, "Q") || !strcmp(t, "q")) printf("    %s.%s = %lld\n", class_getName(c), nm, *(long long *)base); else if (!strcmp(t, "B") || !strcmp(t, "c") || !strcmp(t, "C")) printf("    %s.%s = %d\n", class_getName(c), nm, *(char *)base); else if (!strcmp(t, "S") || !strcmp(t, "s")) printf("    %s.%s = %d\n", class_getName(c), nm, *(short *)base); else if (t[0] == (char)64) { id v = object_getIvar(r, iv[q]); if ([v isKindOfClass: [NSString class]] || [v isKindOfClass: [NSNumber class]]) printf("    %s.%s = %s\n", class_getName(c), nm, [[v description] UTF8String]); } } free(iv); } if ([ni respondsToSelector: sel_registerName("size")]) { CGSize z = ((CGSize (*)(id, SEL))objc_msgSend)(ni, sel_registerName("size")); printf("  size %gx%g\n", z.width, z.height); } }
+				if (getenv("ISCAR_INFO") || ![ni respondsToSelector: sel_registerName("image")]) { k++; continue; }
 				CGImageRef cg = ((CGImageRef (*)(id, SEL))objc_msgSend)(ni, sel_registerName("image"));
 				double sc = ((double (*)(id, SEL))objc_msgSend)(ni, sel_registerName("scale"));
 				printf("  #%d scale %g %s\n", k, sc, cg ? "" : "(no CGImage)");
-				if (cg) { NSString *p = [NSString stringWithFormat: @"/tmp/iscar-%s-%d.png", argv[a], k]; CGImageDestinationRef d = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath: p], CFSTR("public.png"), 1, NULL); CGImageDestinationAddImage(d, cg, NULL); CGImageDestinationFinalize(d); CFRelease(d); printf("  %zux%zu -> %s\n", CGImageGetWidth(cg), CGImageGetHeight(cg), p.UTF8String); }
+				if (cg && getenv("ISCAR_PAUSE")) sleep(8); if (cg) { NSString *p = [NSString stringWithFormat: @"/tmp/iscar-%s-%d.png", argv[a], k]; CGImageDestinationRef d = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath: p], CFSTR("public.png"), 1, NULL); CGImageDestinationAddImage(d, cg, NULL); CGImageDestinationFinalize(d); CFRelease(d); printf("  %zux%zu -> %s\n", CGImageGetWidth(cg), CGImageGetHeight(cg), p.UTF8String); }
 				k++;
 			}
 		}
