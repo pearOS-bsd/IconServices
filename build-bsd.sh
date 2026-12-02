@@ -28,4 +28,4 @@ $LD $L $FW -o "$OUT/iconservicesagent" "$OUT/o/agent.o" "$OUT/o/store_index.o"
 $LD $L -framework Foundation -framework CoreFoundation -o "$OUT/iconservicesd" "$OUT/o/daemon.o"
 file "$OUT/iconservicesagent" "$OUT/iconservicesd" | cut -c1-110
 # the NSXPC round-trip test (test/xpcping.m)
-if [ -n "$WITH_TESTS" ]; then for t in xpcping isenc isclient istype; do clang $OBJC -c "$H/test/$t.m" -o "$OUT/o/$t.o" && $LD $L -framework Foundation -framework CoreFoundation -o "$OUT/$t" "$OUT/o/$t.o"; done; fi
+if [ -n "$WITH_TESTS" ]; then for t in xpcping isenc isclient istype isgen iscar; do clang $OBJC -c "$H/test/$t.m" -o "$OUT/o/$t.o" && $LD $L -framework Foundation -framework CoreFoundation -o "$OUT/$t" "$OUT/o/$t.o"; done; fi
