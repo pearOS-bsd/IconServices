@@ -101,7 +101,7 @@ static NSURL *BundleIconFile(NSURL *bundle)
 	return [bundle URLByAppendingPathComponent: [@"Contents/Resources" stringByAppendingPathComponent: name]];
 }
 
-static id FallbackImage(id icon, CGFloat points, CGFloat scale)
+static CGImageRef FallbackCGImage(id icon, CGFloat points, CGFloat scale)
 {
 	CGImageSourceRef src = NULL;
 	NSString *cls = NSStringFromClass([icon class]);
@@ -133,27 +133,81 @@ static id FallbackImage(id icon, CGFloat points, CGFloat scale)
 	else if ([cls isEqualToString: @"ISTypeIcon"]) {	/* a type: the icon file that CoreTypes declares for it (UTTypeIconFile of its UTExportedTypeDeclarations: what LaunchServices answers on the Mac) */
 		NSString *type = nil; @try { type = [icon valueForKey: @"type"]; } @catch (id e) { (void)e; }
 		NSString *ct = @"/System/Library/CoreServices/CoreTypes.bundle/Contents/";
-		static NSDictionary *icons; static dispatch_once_t once;
+		static NSDictionary *icons, *parents; static dispatch_once_t once;
 		dispatch_once(&once, ^{
-			NSMutableDictionary *m = [NSMutableDictionary dictionary];
+			NSMutableDictionary *m = [NSMutableDictionary dictionary], *par = [NSMutableDictionary dictionary];
 			NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile: [ct stringByAppendingString: @"Info.plist"]];
 			for (NSString *key in @[ @"UTExportedTypeDeclarations", @"UTImportedTypeDeclarations" ]) for (NSDictionary *d in info[key]) {
 				NSString *i = d[@"UTTypeIdentifier"], *f = d[@"UTTypeIconFile"];
 				if (![f isKindOfClass: [NSString class]] && [d[@"UTTypeIcons"] isKindOfClass: [NSDictionary class]]) f = d[@"UTTypeIcons"][@"UTTypeIconFile"];	/* macOS 26: the icon file is in UTTypeIcons */
 				if ([i isKindOfClass: [NSString class]] && [f isKindOfClass: [NSString class]] && !m[i]) m[i] = f;
+				id c = d[@"UTTypeConformsTo"]; if ([c isKindOfClass: [NSString class]]) c = @[ c ];
+				if ([i isKindOfClass: [NSString class]] && [c isKindOfClass: [NSArray class]] && !par[i]) par[i] = c;
 			}
-			icons = m;
+			icons = m; parents = par;
 		});
-		NSString *f = [type isKindOfClass: [NSString class]] ? icons[type] : nil;
+		/* the type's own file, else the first one up the conformance chain (a plain text document: public.data's generic document) */
+		NSString *f = nil; NSMutableArray *todo = [NSMutableArray arrayWithObject: [type isKindOfClass: [NSString class]] ? type : @"public.data"]; NSMutableSet *seen = [NSMutableSet set];
+		while (todo.count && !f && seen.count < 64) { NSString *t = todo[0]; [todo removeObjectAtIndex: 0]; if ([seen containsObject: t]) continue; [seen addObject: t]; f = icons[t]; if (!f) [todo addObjectsFromArray: parents[t] ?: @[]]; if (!f && !todo.count && ![seen containsObject: @"public.data"]) [todo addObject: @"public.data"]; }
 		if (f.length) { if (!f.pathExtension.length) f = [f stringByAppendingPathExtension: @"icns"]; src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath: [[ct stringByAppendingString: @"Resources/"] stringByAppendingString: f]], NULL); }
 		Log(@"type icon %@: %@ (%lu types)", type, f, (unsigned long)icons.count);
 	}
 	CGImageRef im = CopyIcnsImage(src, (size_t)(points * scale + 0.5));
 	if (src) CFRelease(src);
-	if (!im) return nil;
+	return im;
+}
+
+static id IFImageFromCG(CGImageRef im, CGFloat points, CGFloat scale)
+{
 	Class IF = NSClassFromString(@"IFImage");
-	id out = IF ? ADOPT(MSG(void *, void *, SEL, CGImageRef, double, CGSize, BOOL)(RETAINED_ALLOC(IF), sel_registerName("initWithCGImage:scale:minimumSize:placeholder:"), im, scale, CGSizeMake(points, points), NO)) : nil;
+	return IF && im ? ADOPT(MSG(void *, void *, SEL, CGImageRef, double, CGSize, BOOL)(RETAINED_ALLOC(IF), sel_registerName("initWithCGImage:scale:minimumSize:placeholder:"), im, scale, CGSizeMake(points, points), NO)) : nil;
+}
+static id FallbackImage(id icon, CGFloat points, CGFloat scale)
+{
+	CGImageRef im = FallbackCGImage(icon, points, scale);
+	id out = IFImageFromCG(im, points, scale);
 	CGImageRelease(im);
+	return out;
+}
+
+/* share of the pixels of an image that are visible (alpha > 8) */
+static double VisibleShare(CGImageRef im)
+{
+	size_t w = CGImageGetWidth(im), h = CGImageGetHeight(im);
+	if (!w || !h) return 0;
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	uint8_t *px = calloc(w * h, 4);
+	CGContextRef c = px ? CGBitmapContextCreate(px, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast) : NULL;
+	CGColorSpaceRelease(cs);
+	if (!c) { free(px); return 0; }
+	CGContextDrawImage(c, CGRectMake(0, 0, w, h), im);
+	size_t vis = 0; for (size_t i = 0; i < w * h; i++) if (px[i * 4 + 3] > 8) vis++;
+	CGContextRelease(c); free(px);
+	return (double)vis / (double)(w * h);
+}
+
+/* the framework's recipe draws the glyph of a document type (symbol, text) but, on pearOS, not the page under it (the page and its fill come from CoreTypes' asset catalog,
+ * which CoreUI cannot decode here yet): the glyph goes over the page of GenericDocumentIcon.icns, which CoreTypes declares for public.data */
+static id ComposeOverPage(id recipeImage, id icon, CGFloat points, CGFloat scale)
+{
+	if (![recipeImage respondsToSelector: @selector(CGImage)]) return nil;
+	CGImageRef glyph = MSG(CGImageRef, id, SEL)(recipeImage, sel_registerName("CGImage"));
+	if (!glyph || VisibleShare(glyph) > 0.3) return nil;		/* a recipe that drew its own page: as it is */
+	CGImageRef page = FallbackCGImage(icon, points, scale);
+	if (!page) return nil;
+	size_t px = CGImageGetWidth(page);
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	CGContextRef c = CGBitmapContextCreate(NULL, px, px, 8, px * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+	CGColorSpaceRelease(cs);
+	id out = nil;
+	if (c) {
+		CGContextDrawImage(c, CGRectMake(0, 0, px, px), page);
+		CGContextDrawImage(c, CGRectMake(0, 0, px, px), glyph);
+		CGImageRef both = CGBitmapContextCreateImage(c);
+		out = IFImageFromCG(both, points, scale);
+		CGImageRelease(both); CGContextRelease(c);
+	}
+	CGImageRelease(page);
 	return out;
 }
 
@@ -233,11 +287,19 @@ static id FallbackImage(id icon, CGFloat points, CGFloat scale)
 	/* a type icon: the icon file that CoreTypes declares for the type (folders, the Trash, Downloads: the framework's recipe needs LaunchServices bindings that pearOS
 	 * does not have yet and drew a generic "?" document or nothing) */
 	NSString *icls = NSStringFromClass([icon class]);
-	if ([icls isEqualToString: @"ISIcnsIcon"] || [icls isEqualToString: @"ISTypeIcon"]) { image = FallbackImage(icon, size.width, scale); data = image ? [image valueForKey: @"data"] : nil; }
+	/* a type icon is drawn by the framework's recipe (ISmacosDocumentRecipe1016 and the others: a document of the type's symbol / text / background, found through
+	 * the conformance chain in the Launch Services database, which lsd fills from CoreTypes.bundle); the folders keep the file CoreTypes declares for them */
+	BOOL fileFirst = [icls isEqualToString: @"ISIcnsIcon"];
+	if ([icls isEqualToString: @"ISTypeIcon"]) { NSString *t = nil; @try { t = [icon valueForKey: @"type"]; } @catch (id e) { (void)e; } fileFirst = [t isEqual: @"public.folder"] || [t isEqual: @"public.directory"] || [t isEqual: @"public.volume"]; }
+	if (fileFirst) { image = FallbackImage(icon, size.width, scale); data = image ? [image valueForKey: @"data"] : nil; }
 	if (!data) { image = MSG(id, id, SEL, id *)(request, sel_registerName("generateImageReturningRecordIdentifiers:"), &ids); data = image ? [image valueForKey: @"data"] : nil; }
 	if (data && data.length > 48) {	/* an image without one visible pixel (the framework's recipe for an icns on pearOS: the Trash) counts as none */
 		const uint8_t *b = data.bytes; size_t nz = 0; for (size_t k = 48; k < data.length && nz < 64; k++) if (b[k]) nz++;
 		if (nz < 64) { Log(@"%@: the framework's image is empty", icon); data = nil; }
+	}
+	if (data && !fileFirst && [icls isEqualToString: @"ISTypeIcon"]) {
+		id both = ComposeOverPage(image, icon, size.width, scale);
+		if (both) { id d2 = [both valueForKey: @"data"]; if (d2) { image = both; data = d2; Log(@"%@: the recipe's glyph over the generic page", icon); } }
 	}
 	if (!data) { image = FallbackImage(icon, size.width, scale); data = image ? [image valueForKey: @"data"] : nil; Log(@"fallback renderer for %@: %@", icon, data ? @"ok" : @"nothing"); }
 	if (!data) return ADOPT(MSG(void *, void *, SEL, id)(RETAINED_ALLOC(R), sel_registerName("initWithError:"), [NSError errorWithDomain: NSPOSIXErrorDomain code: ENOENT userInfo: nil]));

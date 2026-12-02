@@ -46,3 +46,10 @@ appear).  Reproduce: clear the icon store, restart the agent and the Dock, kill 
 again (`/tmp/wedge.sh` in the session notes).  Until darwinator is fixed the agent runs a watchdog (it asks its own
 service every 3 s and exits after 5 s without an answer; launchd starts a new agent on demand), the Dock asks again
 for icons it did not get, and WindowServer restarts the agent with the clients it restarts after a display change.
+
+## Type icons (pearOS, 2026-12-02)
+`ISTypeIcon` is answered with the framework's recipe once `lsd` has the system's Type records (LaunchServices `lsd/types.m`: without them `UTType` knows no type and the recipe has nothing to draw).  On pearOS the recipe
+draws the glyph of a document type (the `tablecells` of CSV, the `doc.richtext` of PDF) but not the page under it, nor the fills that need CoreTypes' `Assets.car` (`txt-fill`, `ArchiveBackground`: `-[CUINamedImage image]` of those
+images ends in SIGILL in CoreUI here, `test/iscar`); the agent puts the glyph over the page of `GenericDocumentIcon.icns` (`ComposeOverPage`) and, where the recipe gives nothing (text, zip, shell script), uses that page
+(`FallbackCGImage`: the type's own `UTTypeIconFile`, else the first one up the conformance chain).  Folders keep the file CoreTypes declares.  Tools: `test/istype` (type, conformance and icon of a UTI or a file, NSWorkspace
+`iconForFile:`), `test/isgen` (the recipe in this process), `test/iscar` (named images of an asset catalog).  `docs/development/ICONS.md`.
