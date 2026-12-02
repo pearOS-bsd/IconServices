@@ -49,7 +49,7 @@ for icons it did not get, and WindowServer restarts the agent with the clients i
 
 ## Type icons (pearOS, 2026-12-02)
 `ISTypeIcon` is answered with the framework's recipe once `lsd` has the system's Type records (LaunchServices `lsd/types.m`: without them `UTType` knows no type and the recipe has nothing to draw).  On pearOS the recipe
-draws the glyph of a document type (the `tablecells` of CSV, the `doc.richtext` of PDF) but not the page under it, nor the fills that need CoreTypes' `Assets.car` (`txt-fill`, `ArchiveBackground`: `-[CUINamedImage image]` of those
-images ends in SIGILL in CoreUI here, `test/iscar`); the agent puts the glyph over the page of `GenericDocumentIcon.icns` (`ComposeOverPage`) and, where the recipe gives nothing (text, zip, shell script), uses that page
-(`FallbackCGImage`: the type's own `UTTypeIconFile`, else the first one up the conformance chain).  Folders keep the file CoreTypes declares.  Tools: `test/istype` (type, conformance and icon of a UTI or a file, NSWorkspace
-`iconForFile:`), `test/isgen` (the recipe in this process), `test/iscar` (named images of an asset catalog).  `docs/development/ICONS.md`.
+draws the glyph of a document type (the `tablecells` of CSV, the `doc.richtext` of PDF) but not the page under it nor the fills; the agent composes the document (`ComposeDocument`): the page of `GenericDocumentIcon.icns`
+(`FallbackCGImage`: the type's own `UTTypeIconFile`, else the first one up the conformance chain), the type's background image from CoreTypes' `Assets.car` through CoreUI (`CopyTypeBackground`: `txt-fill` text lines,
+`ArchiveBackground`), the recipe's glyph on top.  Folders keep the file CoreTypes declares.  Tools: `test/istype` (type, conformance and icon of a UTI or a file, NSWorkspace `iconForFile:`), `test/isgen` (the recipe in this
+process), `test/iscar` (named images of an asset catalog; `ISCAR_RGBA=1` writes them through an RGBA copy: ImageIO cannot write the gray ones directly), `test/cscheck` (named colour spaces).  `docs/development/ICONS.md`.

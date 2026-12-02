@@ -101,6 +101,28 @@ static NSURL *BundleIconFile(NSURL *bundle)
 	return [bundle URLByAppendingPathComponent: [@"Contents/Resources" stringByAppendingPathComponent: name]];
 }
 
+/* what CoreTypes.bundle's Info.plist declares for the types: icon file, parents (UTTypeConformsTo), background image name (UTTypeIcons / UTTypeIconBackgroundName) */
+static void TypeTables(NSDictionary **icons, NSDictionary **parents, NSDictionary **backgrounds)
+{
+	static NSDictionary *ic, *par, *bg; static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NSMutableDictionary *m = [NSMutableDictionary dictionary], *p = [NSMutableDictionary dictionary], *b = [NSMutableDictionary dictionary];
+		NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile: @"/System/Library/CoreServices/CoreTypes.bundle/Contents/Info.plist"];
+		for (NSString *key in @[ @"UTExportedTypeDeclarations", @"UTImportedTypeDeclarations" ]) for (NSDictionary *d in info[key]) {
+			NSString *i = d[@"UTTypeIdentifier"], *f = d[@"UTTypeIconFile"];
+			NSDictionary *ui = [d[@"UTTypeIcons"] isKindOfClass: [NSDictionary class]] ? d[@"UTTypeIcons"] : nil;
+			if (![f isKindOfClass: [NSString class]]) f = ui[@"UTTypeIconFile"];	/* macOS 26: the icon file is in UTTypeIcons */
+			if (![i isKindOfClass: [NSString class]]) continue;
+			if ([f isKindOfClass: [NSString class]] && !m[i]) m[i] = f;
+			if ([ui[@"UTTypeIconBackgroundName"] isKindOfClass: [NSString class]] && !b[i]) b[i] = ui[@"UTTypeIconBackgroundName"];
+			id c = d[@"UTTypeConformsTo"]; if ([c isKindOfClass: [NSString class]]) c = @[ c ];
+			if ([c isKindOfClass: [NSArray class]] && !p[i]) p[i] = c;
+		}
+		ic = m; par = p; bg = b;
+	});
+	if (icons) *icons = ic; if (parents) *parents = par; if (backgrounds) *backgrounds = bg;
+}
+
 static CGImageRef FallbackCGImage(id icon, CGFloat points, CGFloat scale)
 {
 	CGImageSourceRef src = NULL;
@@ -133,19 +155,7 @@ static CGImageRef FallbackCGImage(id icon, CGFloat points, CGFloat scale)
 	else if ([cls isEqualToString: @"ISTypeIcon"]) {	/* a type: the icon file that CoreTypes declares for it (UTTypeIconFile of its UTExportedTypeDeclarations: what LaunchServices answers on the Mac) */
 		NSString *type = nil; @try { type = [icon valueForKey: @"type"]; } @catch (id e) { (void)e; }
 		NSString *ct = @"/System/Library/CoreServices/CoreTypes.bundle/Contents/";
-		static NSDictionary *icons, *parents; static dispatch_once_t once;
-		dispatch_once(&once, ^{
-			NSMutableDictionary *m = [NSMutableDictionary dictionary], *par = [NSMutableDictionary dictionary];
-			NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile: [ct stringByAppendingString: @"Info.plist"]];
-			for (NSString *key in @[ @"UTExportedTypeDeclarations", @"UTImportedTypeDeclarations" ]) for (NSDictionary *d in info[key]) {
-				NSString *i = d[@"UTTypeIdentifier"], *f = d[@"UTTypeIconFile"];
-				if (![f isKindOfClass: [NSString class]] && [d[@"UTTypeIcons"] isKindOfClass: [NSDictionary class]]) f = d[@"UTTypeIcons"][@"UTTypeIconFile"];	/* macOS 26: the icon file is in UTTypeIcons */
-				if ([i isKindOfClass: [NSString class]] && [f isKindOfClass: [NSString class]] && !m[i]) m[i] = f;
-				id c = d[@"UTTypeConformsTo"]; if ([c isKindOfClass: [NSString class]]) c = @[ c ];
-				if ([i isKindOfClass: [NSString class]] && [c isKindOfClass: [NSArray class]] && !par[i]) par[i] = c;
-			}
-			icons = m; parents = par;
-		});
+		NSDictionary *icons, *parents; TypeTables(&icons, &parents, NULL);
 		/* the type's own file, else the first one up the conformance chain (a plain text document: public.data's generic document) */
 		NSString *f = nil; NSMutableArray *todo = [NSMutableArray arrayWithObject: [type isKindOfClass: [NSString class]] ? type : @"public.data"]; NSMutableSet *seen = [NSMutableSet set];
 		while (todo.count && !f && seen.count < 64) { NSString *t = todo[0]; [todo removeObjectAtIndex: 0]; if ([seen containsObject: t]) continue; [seen addObject: t]; f = icons[t]; if (!f) [todo addObjectsFromArray: parents[t] ?: @[]]; if (!f && !todo.count && ![seen containsObject: @"public.data"]) [todo addObject: @"public.data"]; }
@@ -186,28 +196,53 @@ static double VisibleShare(CGImageRef im)
 	return (double)vis / (double)(w * h);
 }
 
-/* the framework's recipe draws the glyph of a document type (symbol, text) but, on pearOS, not the page under it (the page and its fill come from CoreTypes' asset catalog,
- * which CoreUI cannot decode here yet): the glyph goes over the page of GenericDocumentIcon.icns, which CoreTypes declares for public.data */
-static id ComposeOverPage(id recipeImage, id icon, CGFloat points, CGFloat scale)
+/* the background image CoreTypes' asset catalog has for a type (public.text: txt-fill, the text lines of a document; archives: ArchiveBackground), found up the conformance chain; a
+ * CGImage in a gray space, 1120 points square, that covers the page */
+static CGImageRef CopyTypeBackground(NSString *type)
 {
-	if (![recipeImage respondsToSelector: @selector(CGImage)]) return nil;
-	CGImageRef glyph = MSG(CGImageRef, id, SEL)(recipeImage, sel_registerName("CGImage"));
-	if (!glyph || VisibleShare(glyph) > 0.3) return nil;		/* a recipe that drew its own page: as it is */
+	NSDictionary *parents, *bgs; TypeTables(NULL, &parents, &bgs);
+	NSString *name = nil; NSMutableArray *todo = [NSMutableArray arrayWithObject: type ?: @"public.data"]; NSMutableSet *seen = [NSMutableSet set];
+	while (todo.count && !name && seen.count < 64) { NSString *t = todo[0]; [todo removeObjectAtIndex: 0]; if ([seen containsObject: t]) continue; [seen addObject: t]; name = bgs[t]; if (!name) [todo addObjectsFromArray: parents[t] ?: @[]]; }
+	if (!name) return NULL;
+	static id catalog; static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		if (!dlopen("/System/Library/PrivateFrameworks/CoreUI.framework/CoreUI", RTLD_NOW)) return;
+		catalog = MSG(id, id, SEL, id, NSError **)([NSClassFromString(@"CUICatalog") alloc], sel_registerName("initWithURL:error:"), [NSURL fileURLWithPath: @"/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/Assets.car"], NULL);
+	});
+	if (!catalog) return NULL;
+	for (NSString *n in @[ [name stringByAppendingString: @"/image_1120"], [name stringByAppendingString: @"_16/image_1120"] ]) {
+		NSArray *imgs = MSG(id, id, SEL, id)(catalog, sel_registerName("imagesWithName:"), n);
+		for (id ni in imgs) if ([ni respondsToSelector: sel_registerName("image")]) { CGImageRef cg = MSG(CGImageRef, id, SEL)(ni, sel_registerName("image")); if (cg) { Log(@"background %@: %zux%zu", n, CGImageGetWidth(cg), CGImageGetHeight(cg)); return CGImageRetain(cg); } }
+	}
+	return NULL;
+}
+
+/* A document icon of a type: the page of GenericDocumentIcon.icns (CoreTypes declares it for public.data), under it the type's background (txt-fill: the text lines) and the glyph the
+ * framework's recipe draws (the symbol of CSV, PDF ...).  On pearOS the recipe draws the glyph but not the page and the fills (they come out empty), so the agent puts the pieces together;
+ * a recipe that fills more than 30 % of the square drew its own page: its image is used as it is. */
+static id ComposeDocument(id recipeImage, id icon, CGFloat points, CGFloat scale)
+{
+	CGImageRef glyph = NULL;
+	if (recipeImage && [recipeImage respondsToSelector: @selector(CGImage)]) { glyph = MSG(CGImageRef, id, SEL)(recipeImage, sel_registerName("CGImage")); if (glyph && VisibleShare(glyph) > 0.3) return nil; }
 	CGImageRef page = FallbackCGImage(icon, points, scale);
 	if (!page) return nil;
+	NSString *type = nil; @try { type = [icon valueForKey: @"type"]; } @catch (id e) { (void)e; }
+	CGImageRef bg = CopyTypeBackground([type isKindOfClass: [NSString class]] ? type : nil);
 	size_t px = CGImageGetWidth(page);
 	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
 	CGContextRef c = CGBitmapContextCreate(NULL, px, px, 8, px * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
 	CGColorSpaceRelease(cs);
 	id out = nil;
 	if (c) {
+		CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
 		CGContextDrawImage(c, CGRectMake(0, 0, px, px), page);
-		CGContextDrawImage(c, CGRectMake(0, 0, px, px), glyph);
+		if (bg) CGContextDrawImage(c, CGRectMake(0, 0, px, px), bg);
+		if (glyph) CGContextDrawImage(c, CGRectMake(0, 0, px, px), glyph);
 		CGImageRef both = CGBitmapContextCreateImage(c);
 		out = IFImageFromCG(both, points, scale);
 		CGImageRelease(both); CGContextRelease(c);
 	}
-	CGImageRelease(page);
+	CGImageRelease(page); if (bg) CGImageRelease(bg);
 	return out;
 }
 
@@ -297,9 +332,9 @@ static id ComposeOverPage(id recipeImage, id icon, CGFloat points, CGFloat scale
 		const uint8_t *b = data.bytes; size_t nz = 0; for (size_t k = 48; k < data.length && nz < 64; k++) if (b[k]) nz++;
 		if (nz < 64) { Log(@"%@: the framework's image is empty", icon); data = nil; }
 	}
-	if (data && !fileFirst && [icls isEqualToString: @"ISTypeIcon"]) {
-		id both = ComposeOverPage(image, icon, size.width, scale);
-		if (both) { id d2 = [both valueForKey: @"data"]; if (d2) { image = both; data = d2; Log(@"%@: the recipe's glyph over the generic page", icon); } }
+	if (!fileFirst && [icls isEqualToString: @"ISTypeIcon"]) {
+		id both = ComposeDocument(data ? image : nil, icon, size.width, scale);
+		if (both) { id d2 = [both valueForKey: @"data"]; if (d2) { image = both; data = d2; Log(@"%@: composed document icon", icon); } }
 	}
 	if (!data) { image = FallbackImage(icon, size.width, scale); data = image ? [image valueForKey: @"data"] : nil; Log(@"fallback renderer for %@: %@", icon, data ? @"ok" : @"nothing"); }
 	if (!data) return ADOPT(MSG(void *, void *, SEL, id)(RETAINED_ALLOC(R), sel_registerName("initWithError:"), [NSError errorWithDomain: NSPOSIXErrorDomain code: ENOENT userInfo: nil]));
