@@ -325,7 +325,10 @@ static id ComposeDocument(id recipeImage, id icon, CGFloat points, CGFloat scale
 	/* a type icon is drawn by the framework's recipe (ISmacosDocumentRecipe1016 and the others: a document of the type's symbol / text / background, found through
 	 * the conformance chain in the Launch Services database, which lsd fills from CoreTypes.bundle); the folders keep the file CoreTypes declares for them */
 	BOOL fileFirst = [icls isEqualToString: @"ISIcnsIcon"];
-	if ([icls isEqualToString: @"ISTypeIcon"]) { NSString *t = nil; @try { t = [icon valueForKey: @"type"]; } @catch (id e) { (void)e; } fileFirst = [t isEqual: @"public.folder"] || [t isEqual: @"public.directory"] || [t isEqual: @"public.volume"]; }
+	if ([icls isEqualToString: @"ISTypeIcon"]) { NSString *t = nil; @try { t = [icon valueForKey: @"type"]; } @catch (id e) { (void)e; } fileFirst = [t isEqual: @"public.folder"] || [t isEqual: @"public.directory"] || [t isEqual: @"public.volume"];
+		/* a type that declares an icon file of its own (com.apple.trash-empty: TrashIcon.icns, com.apple.downloads-folder: DownloadsFolder.icns ...) shows that file: the framework's recipe would draw the Mac's compiled-in
+		 * picture, and the icns files of CoreTypes.bundle are the ones pearOS replaces with its own (pearOS-bsd/glyphs artwork) */
+		if (!fileFirst && [t isKindOfClass: [NSString class]]) { NSDictionary *ic; TypeTables(&ic, NULL, NULL); fileFirst = ic[t] != nil && ![ic[t] hasPrefix: @"GenericDocumentIcon"]; } }
 	if (fileFirst) { image = FallbackImage(icon, size.width, scale); data = image ? [image valueForKey: @"data"] : nil; }
 	if (!data) { image = MSG(id, id, SEL, id *)(request, sel_registerName("generateImageReturningRecordIdentifiers:"), &ids); data = image ? [image valueForKey: @"data"] : nil; }
 	if (data && data.length > 48) {	/* an image without one visible pixel (the framework's recipe for an icns on pearOS: the Trash) counts as none */
