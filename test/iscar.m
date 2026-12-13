@@ -5,6 +5,11 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
+CFStringRef CGColorSpaceCopyName(CGColorSpaceRef);
+int CGColorSpaceGetModel(CGColorSpaceRef);
+size_t CGImageGetBitsPerPixel(CGImageRef);
+size_t CGImageGetBitsPerComponent(CGImageRef);
+CGColorSpaceRef CGImageGetColorSpace(CGImageRef);
 #include <signal.h>
 #include <unistd.h>
 extern int backtrace(void **, int); extern void backtrace_symbols_fd(void *const *, int, int);
@@ -33,7 +38,7 @@ int main(int argc, char **argv)
 				CGImageRef cg = ((CGImageRef (*)(id, SEL))objc_msgSend)(ni, sel_registerName("image"));
 				double sc = ((double (*)(id, SEL))objc_msgSend)(ni, sel_registerName("scale"));
 				printf("  #%d scale %g %s\n", k, sc, cg ? "" : "(no CGImage)");
-				if (cg && getenv("ISCAR_PAUSE")) sleep(8); if (cg) { NSString *p = [NSString stringWithFormat: @"/tmp/iscar-%s-%d.png", argv[a], k]; CGImageDestinationRef d = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath: p], CFSTR("public.png"), 1, NULL); CGImageDestinationAddImage(d, cg, NULL); CGImageDestinationFinalize(d); CFRelease(d); printf("  %zux%zu -> %s\n", CGImageGetWidth(cg), CGImageGetHeight(cg), p.UTF8String); }
+				if (cg) { CGColorSpaceRef cs = CGImageGetColorSpace(cg); CFStringRef nm = cs ? CGColorSpaceCopyName(cs) : NULL; printf("  bpc %zu bpp %zu alpha %u space %s model %d\n", CGImageGetBitsPerComponent(cg), CGImageGetBitsPerPixel(cg), (unsigned)CGImageGetAlphaInfo(cg), nm ? [(__bridge NSString *)nm UTF8String] : "(none)", cs ? (int)CGColorSpaceGetModel(cs) : -1); if (getenv("ISCAR_RGBA")) { size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg); CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB(); CGContextRef cx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast); CGContextDrawImage(cx, CGRectMake(0, 0, w, h), cg); CGImageRef c2 = CGBitmapContextCreateImage(cx); CGContextRelease(cx); CGColorSpaceRelease(rgb); NSString *p = [NSString stringWithFormat: @"/tmp/iscar-%d-%d.png", a, k]; CGImageDestinationRef d = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath: p], CFSTR("public.png"), 1, NULL); CGImageDestinationAddImage(d, c2, NULL); CGImageDestinationFinalize(d); CFRelease(d); printf("  RGBA copy %s\n", p.UTF8String); k++; continue; } if (getenv("ISCAR_DRAW")) { CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB(); CGContextRef cx = CGBitmapContextCreate(NULL, 64, 64, 8, 256, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast); printf("  drawing...\n"); CGContextDrawImage(cx, CGRectMake(0, 0, 64, 64), cg); printf("  drawn\n"); CGContextRelease(cx); CGColorSpaceRelease(rgb); continue; } } if (cg && getenv("ISCAR_PAUSE")) sleep(8); if (cg) { NSString *p = [NSString stringWithFormat: @"/tmp/iscar-%s-%d.png", argv[a], k]; CGImageDestinationRef d = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath: p], CFSTR("public.png"), 1, NULL); CGImageDestinationAddImage(d, cg, NULL); CGImageDestinationFinalize(d); CFRelease(d); printf("  %zux%zu -> %s\n", CGImageGetWidth(cg), CGImageGetHeight(cg), p.UTF8String); }
 				k++;
 			}
 		}
