@@ -180,6 +180,45 @@ static id FallbackImage(id icon, CGFloat points, CGFloat scale)
 	return out;
 }
 
+/* number of distinct colours (6 bits per channel) among the opaque pixels of the image scaled to 64 x 64 */
+static size_t DistinctColours(CGImageRef im)
+{
+	enum { N = 64 };
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	uint8_t *px = calloc(N * N, 4);
+	CGContextRef c = px ? CGBitmapContextCreate(px, N, N, 8, N * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast) : NULL;
+	CGColorSpaceRelease(cs);
+	if (!c) { free(px); return SIZE_MAX; }
+	CGContextSetInterpolationQuality(c, kCGInterpolationLow);
+	CGContextDrawImage(c, CGRectMake(0, 0, N, N), im);
+	uint8_t *seen = calloc(1 << 15, 1);	/* 2^18 bits */
+	BOOL ok = seen != NULL;
+	size_t n = 0;
+	for (size_t i = 0; seen && i < N * N; i++) {
+		const uint8_t *p = px + i * 4;
+		if (p[3] < 250) continue;	/* the edge of the rounded square is not a colour of the picture */
+		uint32_t k = ((uint32_t)(p[0] >> 2) << 12) | ((uint32_t)(p[1] >> 2) << 6) | (uint32_t)(p[2] >> 2);
+		if (!(seen[k >> 3] & (1 << (k & 7)))) { seen[k >> 3] |= (uint8_t)(1 << (k & 7)); n++; }
+	}
+	CGContextRelease(c); free(px); free(seen);
+	return ok ? n : SIZE_MAX;
+}
+
+/* An application icon that the recipe drew without its layers: the asset catalog's background fill alone, a flat square (Messages, FaceTime, Phone: one or two colours; Maps: a few) where
+ * the real icon has hundreds of colours (gradients, glyphs, shading).  Seen on ISO 36 (2026-12-17, one boot of the e2e VM): the glyph layers did not load once, and the Dock and the Finder kept
+ * that picture, because the index keeps what the agent stores.  Such an image is not stored as the icon. */
+static BOOL ImageIsFlat(id image)
+{
+	if (!image || ![image respondsToSelector: @selector(CGImage)]) return NO;
+	static int forced;	/* test aid: the file makes the first three checks of the process answer "flat" (the first icon takes the whole path: two retries, then the icns) */
+	if (forced < 3 && access("/tmp/iconservicesagent.flat-test", F_OK) == 0) { forced++; return YES; }
+	CGImageRef cg = MSG(CGImageRef, id, SEL)(image, sel_registerName("CGImage"));
+	if (!cg) return NO;
+	size_t n = DistinctColours(cg);
+	Log(@"image of %zu distinct colours", n);
+	return n < 40;
+}
+
 /* share of the pixels of an image that are visible (alpha > 8) */
 static double VisibleShare(CGImageRef im)
 {
@@ -334,6 +373,23 @@ static id ComposeDocument(id recipeImage, id icon, CGFloat points, CGFloat scale
 	if (data && data.length > 48) {	/* an image without one visible pixel (the framework's recipe for an icns on pearOS: the Trash) counts as none */
 		const uint8_t *b = data.bytes; size_t nz = 0; for (size_t k = 48; k < data.length && nz < 64; k++) if (b[k]) nz++;
 		if (nz < 64) { Log(@"%@: the framework's image is empty", icon); data = nil; }
+	}
+	if (!fileFirst && data && [icls isEqualToString: @"ISBundleIcon"] && ImageIsFlat(image)) {
+		/* the layers did not load: ask the recipe again (twice), then take the picture of the bundle's own icns, which is a whole icon; the flat square is kept only when there is nothing else */
+		BOOL flat = YES;
+		for (int t = 0; flat && t < 2; t++) {
+			Log(@"%@: the recipe's image is a flat colour, asking again (%d)", icon, t + 1);
+			usleep(400000);
+			id again = MSG(id, id, SEL, id *)(request, sel_registerName("generateImageReturningRecordIdentifiers:"), &ids);
+			NSData *d = again ? [again valueForKey: @"data"] : nil;
+			if (d.length > 48) { image = again; data = d; flat = ImageIsFlat(again); }
+		}
+		if (flat) {
+			id fb = FallbackImage(icon, size.width, scale);
+			NSData *d = fb ? [fb valueForKey: @"data"] : nil;
+			Log(@"%@: still flat: %@", icon, d.length > 48 && !ImageIsFlat(fb) ? @"the bundle's icns" : @"no better picture");
+			if (d.length > 48 && !ImageIsFlat(fb)) { image = fb; data = d; }
+		}
 	}
 	if (!fileFirst && [icls isEqualToString: @"ISTypeIcon"]) {
 		id both = ComposeDocument(data ? image : nil, icon, size.width, scale);
